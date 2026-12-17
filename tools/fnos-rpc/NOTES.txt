@@ -1,0 +1,9 @@
+fnOS WebSocket RPC 工具（制作备份时在 VM 上实测可用）
+- ws_full2.py : 实现 getRSAPub/getSI -> RSA加密+HMAC签名 的 fnOS RPC 登录（账号 lang/<YOUR_FNOS_PASSWORD>，板子 192.168.1.101:5666）
+- create_storage.py : 登录后调用 stor.create 创建存储空间（level=1 Basic, fstype=btrfs, disks=["sda2"], 自动等进度到 succ）
+用法（在 Linux/VM，需 python3 + openssl + 已安装的 COM/网络可达板子 5666）：
+  python3 create_storage.py
+注意：
+  1) 删掉重建存储空间前先按《02 灾难恢复》场景5清理残留（mdadm/VG/LV/DB mount行）并在运行中 mkdir -p /vol1；
+  2) 若改过管理员密码/用户名/IP，先改脚本里对应字段；
+  3) 正常刷好后不需要运行这些脚本，仅用于“从原始 p2.img 重建”或排错。

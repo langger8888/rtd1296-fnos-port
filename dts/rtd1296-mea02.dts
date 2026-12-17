@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: (GPL-2.0-or-later OR BSD-2-Clause)
+/*
+ * ETSME ME-A02 / GAIAL-ARM1 —— Realtek RTD1296PB
+ *   (4x Cortex-A53, 4 GiB DDR4, 8 GiB eMMC, RTL8168 GMAC + RTL8822CE WiFi)
+ *
+ * 板级 DTS：面向 XpressReal/linux @ be79582cb (6.6.54-xpressreal-t3)。
+ * 目标：让本板跑 fnOS 1.2.0302（用户空间沿用 CM360 项目的 trim-compat 兼容层）。
+ *
+ * ─────────────────────────────────────────────────────────────────────
+ * 来源与依据
+ * ─────────────────────────────────────────────────────────────────────
+ *   [M] = 本板原厂 DTB 反编译：gailal_arm1.dts (2187 行, 从 eMMC 0x2473000 提取)
+ *   [C] = xiaoabiao/CM360-RTD1296-fnnas 的 boards/rtd1296-cm360/
+ *         rtd1296-cm360.dts —— 同为 RTD1296，已在 fnOS 1.2.0302 上实机验证
+ *   [D] = 6.6 内核树各驱动 probe 代码（决定 DT 属性名与必需性）
+ *
+ * ─────────────────────────────────────────────────────────────────────
+ * 与 CM360 的关键差异（逐项从 [M] 核对，勿套用 CM360 值）
+ * ─────────────────────────────────────────────────────────────────────
+ *   1. 内存：4 GiB 三段布局（CM360 是连续 2 GiB）——见 memory@0
+ *   2. SATA port1 供电：iso_gpio 15（[M] gpios=<0x31 0x0f>）——
+ *      CM360 用 misc_gpio 19。本板是 Realtek 官方参考设计接法。
+ *      port0 供电 misc_gpio 56 与 CM360 相同（[M] <0x45 0x38>=misc_gpio pin56）
+ *   3. PCIe slot1 [M] status=okay 且带完整 phys_a/phys_b PHY 数据——
+ *      CM360 没启用 PCIe（CONFIG_PCIE_RTD not set）。本板 WiFi 走这里。
+ *      第一版先 disabled，待基础系统跑通后单独开（见文末 PCIe 段）。
+ *   4. 网卡：[M] gmac@98016000 compatible="Realtek,r8168"，寄存器/IRQ/版本
+ *      与 [C] 的 r8169soc 节点逐字段相同 → 直接复用 [C] 的 GMAC 写法。
+ *
+ * ─────────────────────────────────────────────────────────────────────
+ * 第一版范围（保守，先让系统跑起来 + 网口通 + 硬盘认到）
+ * ─────────────────────────────────────────────────────────────────────
+ *   启用：cc/ic 时钟复位、uart0、wdt(reboot)、misc+iso GPIO/irq-mux、
+ *         GMAC(网卡)、eMMC、SATA(双口)、chip-info、pinctrl
+ *   暂缓：PCIe/WiFi、USB(本板拓扑与 CM360 不同，需另核)、风扇/温度/LED/SD
+ *   原则：每一步都可回退（有整盘备份 + 引导三件套，见 backups/恢复手册.md）
+ */
+
+/dts-v1/;
+
+#include "rtd1296.dtsi"			/* -> rtd129x.dtsi + A53 cpus + timer */
+#include <dt-bindings/clock/rtd1295-clk.h>
+#include <dt-bindings/reset/rtd1295-reset.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+/ {
+	compatible = "etsme,me-a02", "realtek,rtd1296";
+	model = "ETSME ME-A02 / GAIAL-ARM1 (Realtek RTD1296PB)";
+
+	/* 27 MHz 晶振：[M] osc27M clock-frequency=0x019bfcc0=27000000。
+	 * 名字用小写 "osc27m"：clk-rtd1295-cc.c / ic.c 里 PLL 与 uart0 gate
+	 * 都写死父时钟名 "osc27m"，rtd129x.dtsi 里的大写 osc27M 对不上。 */
+	osc27m: osc27m {
+		compatible = "fixed-clock";
+		clock-frequency = <27000000>;
+		#clock-cells = <0>;
+		clock-output-names = "osc27m";
+	};
+
+	/* [M] memory@0 reg = 3 段，共 3.99 GiB。
+	 * 第 1 段止于 0x98000000（SoC MMIO 基址），必须避开；
+	 * cmdline 的 mem=3879M 是 u-boot 传给内核的裁剪值，与 DT 描述一致。 */
+	memory@0 {
+		device_type = "memory";
+		reg = <0x00000000 0x98000000>,
+		      <0x98200000 0x66e00000>,
+		      <0xff800000 0x007f0000>;
+	};
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		/* earlycon 第 5 参数 27MHz 必须给（[C] 实测：漏了会乱码 0.3 秒） */
+		bootargs = "console=ttyS0,115200 earlycon=uart8250,mmio32,0x98007800,115200,27000000 loglevel=8 ignore_loglevel clk_ignore_unused";
+	};
+
+	/* SMP 从核：[M] 原厂是 "rtk-spin-table" + cpu-release-addr <0 0x9801aa44>。
+	 * 主线只认 "spin-table"（[C] 已验证同 SoC 等价，配合补丁 0003 的
+	 * ioremap+32位写）。cpu@0 不必给，这里四核统一给便于阅读。 */
+	cpus {
+		cpu0: cpu@0 {
+			enable-method = "spin-table";
+			cpu-release-addr = <0x0 0x9801aa44>;
+		};
+		cpu1: cpu@1 {
+			enable-method = "spin-table";
+			cpu-release-addr = <0x0 0x9801aa44>;
+		};
+		cpu2: cpu@2 {
+			enable-method = "spin-table";
+			cpu-release-addr = <0x0 0x9801aa44>;
+		};
+		cpu3: cpu@3 {
+			enable-method = "spin-table";
+			cpu-release-addr = <0x0 0x9801aa44>;
+		};
+	};
+};
+
+/* ── 串口控制台 ─────────────────────────────────────────────────────── */
+&uart0 {
+	status = "okay";
+	clock-frequency = <27000000>;
+	clocks = <&ic RTD1295_ISO_CLK_EN_UR0>;
+	/* [修复] 删掉 rtd129x.dtsi 里默认的 resets=<&iso_reset ...>：
+	 * iso_reset(reset-controller@88) 与 ic(clock-controller@0, reg=0x1000)
+	 * 地址重叠，6.6 下 simple-reset 申请 region 报 -EBUSY(-16) 探测失败：
+	 *   simple-reset 98007088.reset-controller: can't request region ... -16
+	 * 8250_dw probe 的 devm_reset_control_get_optional_exclusive() 因此一直
+	 * 拿到 -EPROBE_DEFER（deferred probe pending），ttyS0 永不注册、
+	 * /dev/console 缺失（procd: failed to set stdio: No such device）。
+	 * 串口无需软件复位，删掉该属性即可让 ttyS0 正常注册。 */
+	/delete-property/ resets;
+	/* [M] serial@98007800 中断走 irq-mux（iso mux bit 2），不是直连 GIC。
+	 * [C] 实测：无中断的 8250 退化成轮询，会出现 input overrun 命令截断。 */
+	interrupts-extended = <&iso_irq_mux 2>;
+};
+
+/* ── reboot：watchdog 当复位源（补丁 0004 给 rtd119x_wdt 加 .restart）──
+ * [M] watchdog@0x98007680 status=okay，寄存器地址与 [C] 相同。 */
+&wdt {
+	status = "okay";
+};
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * 1. CRT / ISO 时钟与复位控制器 —— 一切外设的前置
+ * ═══════════════════════════════════════════════════════════════════════
+ * [M] clk-en@9800000c / @98000010 / @9800708c 与 [C] 一一对应。
+ * [M] clk-en@9800708c 需要 ignore-unused-clocks（本板 iStoreOS DTB 已验证：
+ *     否则 etn 时钟被 late_init 关闭 → GMAC 寄存器访问 SB2 拒绝）。
+ */
+&crt {
+	cc: clock-controller@0 {
+		compatible = "realtek,rtd1295-crt-clk";
+		reg = <0x0 0x1000>;
+		#clock-cells = <1>;
+		#reset-cells = <1>;
+	};
+};
+
+&iso {
+	ic: clock-controller@0 {
+		compatible = "realtek,rtd1295-iso-clk";
+		reg = <0x0 0x1000>;
+		#clock-cells = <1>;
+		#reset-cells = <1>;
+	};
+
+	/* ISO irq-mux：[M] intc@9801B000 老节点 mux1(ISO) 父中断 GIC SPI 41。
+	 * 写法照 [C] rtd129x-iso-irq-mux（新驱动 irq-realtek-mux.c）。
+	 * 两条父中断：index0 主 mux=SPI41，index1 rtc 子集=SPI0。 */
+	iso_irq_mux: iso_irq_mux {
+		compatible = "realtek,rtd129x-iso-irq-mux";
+		syscon = <&iso>;
+		interrupts-extended = <&gic GIC_SPI 41 IRQ_TYPE_LEVEL_HIGH>,
+				      <&gic GIC_SPI 0 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#address-cells = <0>;
+		#interrupt-cells = <1>;
+	};
+
+	/* ISO GPIO（35 个）：[M] rtk_iso_gpio@98007100 phandle 0x31。
+	 * 用于 UART 中断之外的：SATA port1 供电(iso_gpio15)、USB VBUS、
+	 * 盘位灯等。段序相对 vendor 交换（[C] 实测）。
+	 * 本板 [M] gpio-base 需确认，先按 [C] 的 rtd1295-iso-gpio。 */
+	iso_gpio: gpio@100 {
+		compatible = "realtek,rtd1295-iso-gpio";
+		reg = <0x100 0x100>,
+		      <0x0 0x100>;
+		syscon = <&iso>;
+		interrupt-parent = <&iso_irq_mux>;
+		interrupts = <19>, <20>;	/* assert / deassert */
+		gpio-controller;
+		#gpio-cells = <2>;
+		interrupt-controller;
+		#address-cells = <0>;
+		#interrupt-cells = <1>;
+		gpio-ranges = <&pinctrl 0 0 35>;
+	};
+};
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * 1.5 MISC irq-mux + MISC GPIO（101 个）—— SATA port0 供电用
+ * ═══════════════════════════════════════════════════════════════════════
+ * [M] rtk_misc_gpio@9801b100 phandle 0x45；[C] misc 父中断 GIC SPI 40。
+ * 前置：补丁 0000 修 rtd129x-misc-irq-mux 的 .data 复制粘贴 bug。
+ */
+&misc {
+	misc_irq_mux: misc_irq_mux {
+		compatible = "realtek,rtd129x-misc-irq-mux";
+		syscon = <&misc>;
+		interrupts-extended = <&gic GIC_SPI 40 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#address-cells = <0>;
+		#interrupt-cells = <1>;
+	};
+
+	misc_gpio: gpio@0 {
+		compatible = "realtek,rtd1295-misc-gpio";
+		/* 段序相对 vendor 交换：[C] 实测段0=GPIO, 段1=IRQ */
+		reg = <0x100 0x100>,
+		      <0x0 0x100>;
+		interrupt-parent = <&misc_irq_mux>;
+		interrupts = <19>, <20>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		interrupt-controller;
+		#address-cells = <0>;
+		#interrupt-cells = <1>;
+	};
+};
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * 2. 以太网 GMAC —— RTL8168 SoC 内置 IP 核（不走 PCIe）
+ * ═══════════════════════════════════════════════════════════════════════
+ * [M] gmac@98016000: compatible="Realtek,r8168", reg=98016000+98007000,
+ *     IRQ GIC SPI22, mac-version=0x2a, rtl-config=1, output-mode=0(内嵌PHY),
+ *     clocks/clock-names = etn_250m/etn_sys, resets = gmac/gphy。
+ * [C] r8169soc 节点逐字段等价（"etn/etn_sys/etn_250m" 三个 clock 都要给，
+ *     realtek,iso + realtek,sb2 是 129x 强制项）。照搬 [C]，不给 output-mode
+ *     （驱动默认 0=内嵌 PHY；给 2 会导致 RX 恒 0，[C] 实测）。
+ */
+&rbus {
+	nic: r8169soc@16000 {
+		compatible = "realtek,rtd129x-r8169soc";
+		reg = <0x16000 0x1000>;
+		realtek,iso = <&iso>;
+		realtek,sb2 = <&sb2>;
+		interrupts = <GIC_SPI 22 IRQ_TYPE_LEVEL_HIGH>;
+
+		clocks = <&cc RTD1295_CRT_CLK_EN_ETN>,
+			 <&ic RTD1295_ISO_CLK_EN_ETN_SYS>,
+			 <&ic RTD1295_ISO_CLK_EN_ETN_250M>;
+		clock-names = "etn", "etn_sys", "etn_250m";
+
+		resets = <&ic RTD1295_ISO_RSTN_GMAC>,
+			 <&ic RTD1295_ISO_RSTN_GPHY>;
+		reset-names = "gmac", "gphy";
+
+		led-cfg = <0x00002070>;
+		status = "okay";
+	};
+};
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * 3. eMMC 8 GiB HS200 —— 系统盘载体
+ * ═══════════════════════════════════════════════════════════════════════
+ * [M] emmc@98012000（compatible realtek,rtk1295-emmc）与 [C] 同款芯片
+ *     (8GTF4R / 8GTF4)。reg/clocks/resets 照 [C]（rtkemmc.c 驱动，
+ *     速度档 speed-step=2 HS200）。pddrive 用 [C] 原厂 1296 板值。
+ */
+&rbus {
+	emmc: emmc@12000 {
+		compatible = "realtek,rtd1295-emmc";
+		reg = <0x12000 0xa00>,
+		      <0x00000 0x600>,
+		      <0x1a000 0x80>,
+		      <0x1b000 0x150>;
+		interrupts = <GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH>;
+
+		clocks = <&cc RTD1295_CRT_CLK_EN_EMMC>,
+			 <&cc RTD1295_CRT_CLK_EN_EMMC_IP>,
+			 <&cc RTD1295_CRT_CLK_EN_CR>;
+		clock-names = "emmc", "emmc_ip", "cr";
+
+		resets = <&cc RTD1295_CRT_RSTN_EMMC>;
+		reset-names = "emmc";
+
+		speed-step = <2>;
+		pddrive_nf_s0 = <1 0x77 0x77 0x77 0x33>;
+		pddrive_nf_s2 = <1 0xbb 0xbb 0xbb 0x33>;
+		phase_tuning = <0 0>;
+
+		status = "okay";
+	};
+};
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * 4. SATA 双口 —— ★ 本板与 CM360 供电 GPIO 不同
+ * ═══════════════════════════════════════════════════════════════════════
+ * [M] sata@9803F000: reg=9803f000+0x1000, IRQ GIC SPI28, 双 port。
+ *   port0 gpios=<0x45 0x38> = misc_gpio pin 56  （与 CM360 相同）
+ *   port1 gpios=<0x31 0x0f> = iso_gpio  pin 15  （★ CM360 是 misc_gpio19）
+ *   这是 Realtek 官方 rtd-1296-sata.dtsi 的接法；原厂 DTB 是"圣旨"。
+ * clocks/resets/PHY 与 [C] 相同（同一 SoC），照搬。
+ */
+&sb2 {
+	chip_info: chip-info@200 {
+		compatible = "realtek,soc-chip";
+		reg = <0x200 0x8>;
+		iso-syscon = <&iso>;
+	};
+};
+
+&rbus {
+	sata_wrap_mea02: sata-wrap@3ff60 {
+		compatible = "syscon";
+		reg = <0x3ff60 0x100>;
+	};
+
+	sata_phy_mea02: sata-phy@3ff60 {
+		compatible = "realtek,rtk-sata-phy";
+		reg = <0x3ff60 0x100>;
+		realtek,phyctl = <&sb2>;
+		clocks = <&cc RTD1295_CRT_CLK_EN_SATA_ALIVE_0>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		#phy-cells = <1>;
+		status = "okay";
+
+		sata-phy@0 { reg = <0>; };
+		sata-phy@1 { reg = <1>; };
+	};
+
+	sata: sata@3f000 {
+		compatible = "realtek,ahci-sata";
+		reg = <0x3f000 0x1000>;
+		interrupts = <GIC_SPI 28 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&cc RTD1295_CRT_CLK_EN_SATA_0>,
+			 <&cc RTD1295_CRT_CLK_EN_SATA_ALIVE_0>,
+			 <&cc RTD1295_CRT_CLK_EN_SATA_1>,
+			 <&cc RTD1295_CRT_CLK_EN_SATA_ALIVE_1>;
+		resets = <&cc RTD1295_CRT_RSTN_SATA_0>,
+			 <&cc RTD1295_CRT_RSTN_SATA_PHY_0>,
+			 <&cc RTD1295_CRT_RSTN_SATA_1>,
+			 <&cc RTD1295_CRT_RSTN_SATA_PHY_1>;
+		realtek,satawrap = <&sata_wrap_mea02>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		sata-port@0 {
+			reg = <0>;
+			phys = <&sata_phy_mea02 0>;
+			resets = <&cc RTD1295_CRT_RSTN_SATA_PHY_POW_0>;
+			sata-gpios = <&misc_gpio 56 GPIO_ACTIVE_HIGH>;	/* [M] misc_gpio pin56 */
+		};
+
+		sata-port@1 {
+			reg = <1>;
+			phys = <&sata_phy_mea02 1>;
+			resets = <&cc RTD1295_CRT_RSTN_SATA_PHY_POW_1>;
+			sata-gpios = <&iso_gpio 15 GPIO_ACTIVE_HIGH>;	/* [M] iso_gpio pin15 ★ */
+		};
+	};
+};
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * 5. pinctrl —— ISO GPIO 的 gpio-ranges 前置（iso_gpio 节点引用它）
+ * ═══════════════════════════════════════════════════════════════════════
+ * [M] pinctrl@9801A000。6.6 驱动 rtd_pinctrl_probe 只 of_iomap(reg[0])。
+ * 先空配置（只满足 gpio-ranges 的 phandle），pinmux 具体群组日后按需要加。
+ */
+&rbus {
+	pinctrl: pinctrl@1a000 {
+		compatible = "realtek,rtd1295-iso-pinctrl";
+		reg = <0x1a000 0x97c>;
+		status = "okay";
+	};
+};
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * 附：下一阶段要补的节点（坐标已从 [M] 备好，本版先不开）
+ * ═══════════════════════════════════════════════════════════════════════
+ *
+ * PCIe slot1（RTL8822CE WiFi 所在总线）—— [M] pcie@9804E000:
+ *   compatible = "realtek,rtk-pcie-slot1"
+ *   reg = <0x4e000 0x1000>, <0x4f000 0x1000>, <0x1c600 0x100>,
+ *         <0x1a000 0x300>, <0x12000 0x1000>
+ *   interrupt-map 父 = GIC SPI 61 (0x3d)
+ *   需 config CONFIG_PCIE_RTD=y（6.6 树 drivers/pci/controller/pcie-rtd.c 存在）
+ *   + CONFIG_R8169=y（若 WiFi 走标准 PCIe r8169 路径）/ WiFi 需 vendor rtw 驱动
+ *   ★ 这是 CM360 项目完全没做的部分，属于本板新增工作。
+ *
+ * USB —— [M] rtk_usb_power_manager@0:
+ *   VBUS GPIO = <0x31 0x01>, <0x31 0x1f>, <0x31 0x20>
+ *             = iso_gpio 1 / 31 / 32（与 [C] CM360 完全相同！）
+ *   拓扑需核对 [M] usb_phy_ctrl=0x98013340 等寄存器，与 [C] 的 usb-manager
+ *   结构对齐后照抄（端口映射/中断 GIC SPI21 大概率一致）。
+ *
+ * 风扇/温度/LED —— [M] power-management 用 pwm（pwm phandle 0x52），
+ *   温度节点地址待查（逆向记录提到 9801d150/980124b4，与 [C] 的 0x1d100 不同）。
+ */

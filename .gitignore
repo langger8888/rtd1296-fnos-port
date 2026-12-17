@@ -1,0 +1,59 @@
+# 编译产物 / 二进制固件（本项目不收录，超出 GitHub 单文件限制且涉及版权）
+*.img
+*.img.zst
+*.img.gz
+*.bin
+*.dtb
+*.o
+*.ko
+*.a
+*.so
+Image
+Image-*
+uImage
+vmlinux
+System.map*
+*.cpio
+*.cpio.gz
+*.uimg
+*.tar.gz
+*.tgz
+*.zst
+
+# 内核编译中间产物
+kernel/linux/
+kernel/*.tar.gz
+kernel/build_*.log
+*.mod.c
+*.order
+*.symvers
+.tmp_vmlinux*
+
+# 凭据与隐私（永不提交）
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+authorized_keys
+shadow
+*.sha256
+SHA256SUMS.txt
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 日志
+*.log
+!docs/**/*.log
